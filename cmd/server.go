@@ -2,9 +2,16 @@ package cmd
 
 import (
 	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
 
+	lclient "github.com/LINBIT/golinstor/client"
 	"github.com/LINBIT/linstor-gateway/client"
 	"github.com/LINBIT/linstor-gateway/pkg/rest"
+	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
@@ -30,13 +37,8 @@ linstor-gateway server --addr=":8337"`,
 				return err
 			}
 
-			// Always add controller-based origins if controllers are configured
-			if len(controllers) > 0 {
-				for _, ctrl := range controllers {
-					corsOrigins = append(corsOrigins, fmt.Sprintf("http://%s:3370", ctrl))
-					corsOrigins = append(corsOrigins, fmt.Sprintf("https://%s:3370", ctrl))
-				}
-			}
+			// Always allow the LINSTOR GUI served by the configured controllers
+			corsOrigins = append(corsOrigins, controllerOrigins(corsControllers(controllers))...)
 
 			rest.ListenAndServe(addr, controllers, token, corsOrigins)
 			return nil
@@ -55,4 +57,91 @@ linstor-gateway server --addr=":8337"`,
 	serverCmd.DisableAutoGenTag = true
 
 	return serverCmd
+}
+
+// corsControllers returns the controllers to allow the LINSTOR GUI of. Like
+// golinstor, it takes the configured controllers, or else those listed in
+// $LS_CONTROLLERS.
+func corsControllers(controllers []string) []string {
+	if len(controllers) > 0 {
+		return controllers
+	}
+	if env := os.Getenv(lclient.ControllerUrlEnv); env != "" {
+		return strings.Split(env, ",")
+	}
+	return nil
+}
+
+// controllerOrigins returns the CORS origins of the LINSTOR GUI served by the
+// given controllers. A controller is given the way golinstor accepts it: as a
+// URL such as "https://10.0.0.1:3371", or as a host with an optional port.
+//
+// For every controller host, the origins are http://host:3370, https://host:3370
+// and https://host:3371, plus the controller's own address if it names a port.
+func controllerOrigins(controllers []string) []string {
+	var origins []string
+	add := func(scheme, host, port string) {
+		hostPort := net.JoinHostPort(host, port)
+		if scheme == "http" && port == "80" || scheme == "https" && port == "443" {
+			// Browsers leave the default port out of the Origin header.
+			hostPort = host
+			if strings.Contains(host, ":") {
+				hostPort = "[" + host + "]"
+			}
+		}
+		origin := scheme + "://" + hostPort
+		if !slices.Contains(origins, origin) {
+			origins = append(origins, origin)
+		}
+	}
+
+	for _, ctrl := range controllers {
+		u, err := parseController(ctrl)
+		if err != nil {
+			log.Warnf("Not allowing CORS requests from the GUI of controller %q: %v", ctrl, err)
+			continue
+		}
+		host := u.Hostname()
+		add("http", host, "3370")
+		add("https", host, "3370")
+		add("https", host, "3371")
+
+		port := u.Port()
+		switch {
+		case port == "":
+		case u.Scheme == "":
+			// Without a scheme, golinstor picks http or https from its
+			// environment, so allow both.
+			add("http", host, port)
+			add("https", host, port)
+		default:
+			add(u.Scheme, host, port)
+		}
+	}
+	return origins
+}
+
+// parseController parses a controller address like golinstor does. The
+// scheme of the result is "http", "https", or "" if the address has none.
+func parseController(ctrl string) (*url.URL, error) {
+	if !strings.Contains(ctrl, "://") {
+		ctrl = "linstor://" + ctrl
+	}
+	u, err := url.Parse(ctrl)
+	if err != nil {
+		return nil, err
+	}
+	switch u.Scheme {
+	case "http", "https":
+	case "linstor":
+		u.Scheme = ""
+	case "linstor+ssl":
+		u.Scheme = "https"
+	default:
+		return nil, fmt.Errorf("unsupported scheme %q", u.Scheme)
+	}
+	if u.Hostname() == "" {
+		return nil, fmt.Errorf("no host")
+	}
+	return u, nil
 }

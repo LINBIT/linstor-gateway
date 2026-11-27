@@ -83,6 +83,13 @@ func ListenAndServe(addr string, controllers []string, token string, allowedOrig
 
 	s.routes()
 
+	c := NewCORS(allowedOrigins)
+	log.Fatal(http.ListenAndServe(addr, c.Handler(s.router)))
+}
+
+// NewCORS returns the CORS handling of the REST API, which allows requests
+// from the given origins only.
+func NewCORS(allowedOrigins []string) *cors.Cors {
 	opts := cors.Options{
 		AllowedMethods: []string{
 			http.MethodGet,
@@ -107,11 +114,10 @@ func ListenAndServe(addr string, controllers []string, token string, allowedOrig
 		opts.AllowOriginFunc = func(origin string) bool { return false }
 	}
 
-	c := cors.New(opts)
 	if len(allowedOrigins) > 0 {
 		log.Debugf("CORS: AllowedOrigins=%v", allowedOrigins)
 	} else {
 		log.Debugf("CORS: No origins allowed")
 	}
-	log.Fatal(http.ListenAndServe(addr, c.Handler(s.router)))
+	return cors.New(opts)
 }
